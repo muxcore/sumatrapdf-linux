@@ -1,0 +1,12 @@
+out/
+.work/
+node_modules/
+*.o
+*.d
+*.a
+*.tar.gz
+*.tar.xz
+log.txt
+sumlog.txt
+.vscode/
+.idea/
