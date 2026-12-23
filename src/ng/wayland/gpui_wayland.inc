@@ -9,6 +9,7 @@ struct WlShmBuf {
     int w = 0;
     int h = 0;
     bool busy = false;
+    Window* win = nullptr;
 };
 
 struct WlOutputInfo {
@@ -20,6 +21,18 @@ struct WlOutputInfo {
     int h = 1080;
     int scale = 1;
     int refreshMHz = 60000;
+    int32_t transform = WL_OUTPUT_TRANSFORM_NORMAL;
+};
+
+struct WlOfferData {
+    wl_data_offer* offer = nullptr;
+    Vec<Str> mimes;
+    bool hasUriList = false;
+};
+
+struct WlActivationReq {
+    xdg_activation_token_v1* token = nullptr;
+    Window* targetWin = nullptr;
 };
 
 struct PlatWindow {
@@ -29,22 +42,35 @@ struct PlatWindow {
     xdg_popup* xdgPopup = nullptr;
     xdg_positioner* xdgPositioner = nullptr;
     zxdg_toplevel_decoration_v1* decoration = nullptr;
+    xdg_dialog_v1* xdgDialog = nullptr;
+    wp_alpha_modifier_surface_v1* alphaSurface = nullptr;
     wl_callback* frameCb = nullptr;
 
     WlShmBuf bufs[3] = {};
     int lastPresented = -1;
+    Vec<wl_output*> outputs;
 
     bool configured = false;
     bool waitFrame = false;
+    bool deferredRedraw = false;
     bool visible = false;
     bool closed = false;
     bool serverDecorated = false;
+    bool decoConfigured = false;
+    bool isModal = false;
+    bool clickThrough = false;
+    int opacityPercent = 100;
+    uint32_t repositionToken = 0;
 
     bool accessibilityFocused = false;
     Str accessibilityTitle = {};
 
+    int posX = 0;
+    int posY = 0;
     int dipW = 800;
     int dipH = 600;
+    int savedNormalW = 800;
+    int savedNormalH = 600;
     int pxW = 800;
     int pxH = 600;
     int scale = 1;
@@ -71,16 +97,22 @@ static wl_registry* gWlRegistry = nullptr;
 static wl_compositor* gWlCompositor = nullptr;
 static wl_shm* gWlShm = nullptr;
 static xdg_wm_base* gXdgWmBase = nullptr;
+static uint32_t gXdgWmBaseVersion = 0;
 static zxdg_decoration_manager_v1* gXdgDecoMgr = nullptr;
+static xdg_activation_v1* gXdgActivation = nullptr;
+static xdg_wm_dialog_v1* gXdgDialogWm = nullptr;
+static wp_alpha_modifier_v1* gAlphaModifierMgr = nullptr;
 static wl_seat* gWlSeat = nullptr;
 static wl_pointer* gWlPointer = nullptr;
 static wl_keyboard* gWlKeyboard = nullptr;
 static wl_data_device_manager* gWlDataMgr = nullptr;
+static uint32_t gWlDataMgrVersion = 0;
 static wl_data_device* gWlDataDevice = nullptr;
 static wp_cursor_shape_manager_v1* gCursorShapeMgr = nullptr;
 static wp_cursor_shape_device_v1* gCursorShapeDev = nullptr;
 
 static wl_cursor_theme* gCursorTheme = nullptr;
+static int gCursorThemeScale = 0;
 static wl_surface* gCursorSurface = nullptr;
 
 static xkb_context* gXkbCtx = nullptr;
@@ -88,14 +120,19 @@ static xkb_keymap* gXkbKeymap = nullptr;
 static xkb_state* gXkbState = nullptr;
 
 static App* gWlApp = nullptr;
-static Vec<WlOutputInfo> gOutputs;
+static Vec<WlOutputInfo*> gOutputs;
+static Vec<WlOfferData*> gLiveOffers;
+static Vec<WlActivationReq*> gPendingActivations;
 
 static Window* gPointerWin = nullptr;
+static Window* gMouseCaptureWin = nullptr;
 static Window* gKeyboardWin = nullptr;
 static float gPointerX = 0.f;
 static float gPointerY = 0.f;
 static uint32_t gPointerButtons = 0;
+static uint32_t gSwallowedButtons = 0;
 static uint32_t gLastPointerSerial = 0;
+static uint32_t gLastInputSerial = 0;
 static uint32_t gLastSerial = 0;
 
 static bool gModShift = false;
@@ -118,13 +155,24 @@ static Str gClipboardPaths = {};
 static bool gClipboardCut = false;
 static wl_data_source* gClipboardSource = nullptr;
 static wl_data_offer* gSelectionOffer = nullptr;
-static Vec<Str> gSelectionMimes;
+static std::atomic<int> gActiveSendThreads{0};
 
 static wl_data_offer* gDndOffer = nullptr;
 static Window* gDndWin = nullptr;
 static bool gDndHasUri = false;
 static float gDndX = 0.f;
 static float gDndY = 0.f;
+
+struct AsyncDndRead {
+    int fd = -1;
+    wl_data_offer* offer = nullptr;
+    Window* win = nullptr;
+    float x = 0.f;
+    float y = 0.f;
+    double deadline = 0.0;
+    StrBuilder buf;
+};
+static AsyncDndRead gAsyncDnd;
 
 static WindowButtonLayout gButtonLayout = {
     true,
@@ -328,30 +376,49 @@ static void DestroyShmBuf(WlShmBuf& b) {
     b.w = 0;
     b.h = 0;
     b.busy = false;
+    b.win = nullptr;
 }
 
 static void OnBufferRelease(void* data, wl_buffer* buffer) {
     (void)buffer;
     auto* b = (WlShmBuf*)data;
     b->busy = false;
+    if (b->win && b->win->plat && b->win->plat->deferredRedraw) {
+        b->win->plat->deferredRedraw = false;
+        b->win->dirty = true;
+    }
 }
 
 static const wl_buffer_listener kBufferListener = {
     .release = OnBufferRelease,
 };
 
-static WlShmBuf* AcquireShmBuf(PlatWindow* pw, int w, int h) {
-    if (!gWlShm || w <= 0 || h <= 0) return nullptr;
+static WlShmBuf* AcquireShmBuf(Window* win, int w, int h) {
+    if (!win || !win->plat || !gWlShm || w <= 0 || h <= 0) return nullptr;
+    PlatWindow* pw = win->plat;
     int idx = -1;
+    // Prefer an idle buffer that already matches the requested dimensions.
     for (int i = 0; i < 3; i++) {
-        if (!pw->bufs[i].busy) {
+        if (!pw->bufs[i].busy && pw->bufs[i].buf && pw->bufs[i].w == w && pw->bufs[i].h == h) {
             idx = i;
             break;
         }
     }
-    if (idx < 0) idx = 0;
+    if (idx < 0) {
+        for (int i = 0; i < 3; i++) {
+            if (!pw->bufs[i].busy) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) {
+        // All buffers are still owned by the compositor; never destroy a busy buffer.
+        return nullptr;
+    }
     WlShmBuf& b = pw->bufs[idx];
     if (b.buf && b.w == w && b.h == h && !b.busy) {
+        b.win = win;
         pw->lastPresented = idx;
         return &b;
     }
@@ -392,6 +459,7 @@ static WlShmBuf* AcquireShmBuf(PlatWindow* pw, int w, int h) {
     b.w = w;
     b.h = h;
     b.busy = false;
+    b.win = win;
     pw->lastPresented = idx;
     return &b;
 }
@@ -403,6 +471,10 @@ static void OnFrameDone(void* data, wl_callback* cb, uint32_t time) {
     if (win && win->plat && win->plat->frameCb == cb) {
         win->plat->frameCb = nullptr;
         win->plat->waitFrame = false;
+        if (win->plat->deferredRedraw) {
+            win->plat->deferredRedraw = false;
+            win->dirty = true;
+        }
     }
 }
 
@@ -414,14 +486,38 @@ static void Redraw(Window* win) {
     PlatWindow* pw = win->plat;
     if (!pw || !pw->surface || !pw->configured || !pw->visible) return;
     if (pw->pxW <= 0 || pw->pxH <= 0) return;
-    win->dirty = false;
 
-    WlShmBuf* b = AcquireShmBuf(pw, pw->pxW, pw->pxH);
-    if (!b || !b->cairo) return;
+    WlShmBuf* b = AcquireShmBuf(win, pw->pxW, pw->pxH);
+    if (!b || !b->cairo) {
+        // Defer redraw until a buffer release or frame callback arrives so we
+        // neither corrupt a busy buffer nor spin the event loop.
+        win->dirty = false;
+        pw->deferredRedraw = true;
+        if (!pw->frameCb) {
+            pw->frameCb = wl_surface_frame(pw->surface);
+            if (pw->frameCb) {
+                wl_callback_add_listener(pw->frameCb, &kFrameListener, win);
+                wl_surface_commit(pw->surface);
+                wl_display_flush(gWlDisplay);
+            }
+        }
+        return;
+    }
+    pw->deferredRedraw = false;
+    win->dirty = false;
 
     win->paint.dpi = 96 * pw->scale;
     cairo_surface_set_device_scale(b->cairo, (double)pw->scale, (double)pw->scale);
     WindowDrawFrame(win, b->cairo, pw->pxW, pw->pxH, (float)pw->dipW, (float)pw->dipH);
+    if (!pw->alphaSurface && pw->opacityPercent < 100) {
+        cairo_t* cr = cairo_create(b->cairo);
+        if (cr) {
+            cairo_set_operator(cr, CAIRO_OPERATOR_DEST_IN);
+            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, (double)pw->opacityPercent / 100.0);
+            cairo_paint(cr);
+            cairo_destroy(cr);
+        }
+    }
     cairo_surface_flush(b->cairo);
 
     wl_surface_set_buffer_scale(pw->surface, pw->scale);
@@ -495,6 +591,15 @@ static const char* CursorNameFor(CursorKind kind) {
     }
 }
 
+static int CursorBaseSize() {
+    const char* env = getenv("XCURSOR_SIZE");
+    if (env && env[0]) {
+        int sz = atoi(env);
+        if (sz >= 8 && sz <= 256) return sz;
+    }
+    return 24;
+}
+
 void PlatSetCursor(Window* win, CursorKind kind) {
     if (!gWlPointer || win != gPointerWin || !gLastPointerSerial) return;
     if (win && win->cursorHidden) {
@@ -505,8 +610,16 @@ void PlatSetCursor(Window* win, CursorKind kind) {
         wp_cursor_shape_device_v1_set_shape(gCursorShapeDev, gLastPointerSerial, CursorShapeFor(kind));
         return;
     }
-    if (!gCursorTheme && gWlShm) {
-        gCursorTheme = wl_cursor_theme_load(nullptr, 24, gWlShm);
+    int scale = (win && win->plat && win->plat->scale > 0) ? win->plat->scale : 1;
+    if ((!gCursorTheme || gCursorThemeScale != scale) && gWlShm) {
+        if (gCursorTheme) {
+            wl_cursor_theme_destroy(gCursorTheme);
+            gCursorTheme = nullptr;
+        }
+        const char* themeName = getenv("XCURSOR_THEME");
+        if (themeName && !themeName[0]) themeName = nullptr;
+        gCursorTheme = wl_cursor_theme_load(themeName, CursorBaseSize() * scale, gWlShm);
+        gCursorThemeScale = gCursorTheme ? scale : 0;
     }
     if (!gCursorSurface && gWlCompositor) {
         gCursorSurface = wl_compositor_create_surface(gWlCompositor);
@@ -517,8 +630,11 @@ void PlatSetCursor(Window* win, CursorKind kind) {
         if (cur && cur->image_count > 0) {
             wl_cursor_image* img = cur->images[0];
             wl_buffer* buf = wl_cursor_image_get_buffer(img);
+            int curScale = gCursorThemeScale > 0 ? gCursorThemeScale : 1;
+            wl_surface_set_buffer_scale(gCursorSurface, curScale);
             wl_pointer_set_cursor(gWlPointer, gLastPointerSerial, gCursorSurface,
-                                  (int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+                                  (int32_t)img->hotspot_x / curScale,
+                                  (int32_t)img->hotspot_y / curScale);
             wl_surface_attach(gCursorSurface, buf, 0, 0);
             wl_surface_damage_buffer(gCursorSurface, 0, 0, (int32_t)img->width, (int32_t)img->height);
             wl_surface_commit(gCursorSurface);
@@ -530,7 +646,9 @@ void PlatSetCursor(Window* win, CursorKind kind) {
 
 static bool ClientDecorated(Window* win) {
     if (!win || !win->plat) return false;
+    if (win->opts.frameless || win->opts.kind == WindowKind::PopUp) return false;
     if (win->opts.clientTitleBar || win->opts.borderless) return true;
+    if (win->plat->decoration && !win->plat->decoConfigured) return false;
     return !win->plat->serverDecorated;
 }
 
@@ -602,6 +720,8 @@ static void FrameConfigured(Window* win) {
     WindowBoundsNotify(win, WindowBoundsEvent::Changed);
 }
 
+static void CancelAsyncDnd();
+
 static void DestroyPlatWindow(Window* win) {
     if (!win || !win->plat) return;
     PlatWindow* pw = win->plat;
@@ -609,18 +729,36 @@ static void DestroyPlatWindow(Window* win) {
     pw->accessibilityFocused = false;
     AccessibilityLinuxFocusChanged(win);
     AccessibilityLinuxForgetWindow(win);
-    if (gPointerWin == win) gPointerWin = nullptr;
+    for (WlActivationReq* req : gPendingActivations) {
+        if (req && req->targetWin == win) req->targetWin = nullptr;
+    }
+    if (gPointerWin == win) {
+        gPointerWin = nullptr;
+        gPointerButtons = 0;
+        gSwallowedButtons = 0;
+    }
+    if (gMouseCaptureWin == win) gMouseCaptureWin = nullptr;
     if (gKeyboardWin == win) {
         gKeyboardWin = nullptr;
         gRepeatKey = 0;
     }
     if (gDndWin == win) gDndWin = nullptr;
+    if (gAsyncDnd.win == win) CancelAsyncDnd();
     if (pw->frameCb) {
         wl_callback_destroy(pw->frameCb);
         pw->frameCb = nullptr;
     }
     for (int i = 0; i < 3; i++) {
         DestroyShmBuf(pw->bufs[i]);
+    }
+    VecReset(pw->outputs);
+    if (pw->alphaSurface) {
+        wp_alpha_modifier_surface_v1_destroy(pw->alphaSurface);
+        pw->alphaSurface = nullptr;
+    }
+    if (pw->xdgDialog) {
+        xdg_dialog_v1_destroy(pw->xdgDialog);
+        pw->xdgDialog = nullptr;
     }
     if (pw->decoration) {
         zxdg_toplevel_decoration_v1_destroy(pw->decoration);
@@ -661,22 +799,54 @@ static void OnXdgSurfaceConfigure(void* data, xdg_surface* xs, uint32_t serial) 
     PlatWindow* pw = win->plat;
     pw->configured = true;
 
-    bool sizeChanged = false;
-    if (pw->pendingW > 0 && pw->pendingH > 0) {
-        if (pw->dipW != pw->pendingW || pw->dipH != pw->pendingH) {
-            pw->dipW = pw->pendingW;
-            pw->dipH = pw->pendingH;
-            pw->pxW = pw->dipW * pw->scale;
-            pw->pxH = pw->dipH * pw->scale;
-            sizeChanged = true;
-        }
-        pw->pendingW = 0;
-        pw->pendingH = 0;
-    }
     bool wasMax = win->maximized;
     bool wasFull = win->fullScreen;
-    win->maximized = pw->pendingMax;
-    win->fullScreen = pw->pendingFull;
+    bool wasTiled = win->tiling.IsTiled();
+    bool isMax = pw->pendingMax;
+    bool isFull = pw->pendingFull;
+    bool isTiled = pw->pendingTiling.IsTiled();
+
+    bool wasNormal = !wasMax && !wasFull && !wasTiled;
+    bool isNormal = !isMax && !isFull && !isTiled;
+
+    if (wasNormal && !isNormal && pw->dipW > 0 && pw->dipH > 0) {
+        pw->savedNormalW = pw->dipW;
+        pw->savedNormalH = pw->dipH;
+    }
+
+    int targetW = pw->dipW;
+    int targetH = pw->dipH;
+    if (pw->pendingW > 0) {
+        targetW = pw->pendingW;
+    } else if (!wasNormal && isNormal && pw->savedNormalW > 0) {
+        targetW = pw->savedNormalW;
+    }
+    if (pw->pendingH > 0) {
+        targetH = pw->pendingH;
+    } else if (!wasNormal && isNormal && pw->savedNormalH > 0) {
+        targetH = pw->savedNormalH;
+    }
+    pw->pendingW = 0;
+    pw->pendingH = 0;
+
+    bool sizeChanged = false;
+    if (targetW > 0 && targetH > 0 && (pw->dipW != targetW || pw->dipH != targetH)) {
+        pw->dipW = targetW;
+        pw->dipH = targetH;
+        pw->pxW = pw->dipW * pw->scale;
+        pw->pxH = pw->dipH * pw->scale;
+        sizeChanged = true;
+    }
+    if (isNormal && pw->dipW > 0 && pw->dipH > 0) {
+        pw->savedNormalW = pw->dipW;
+        pw->savedNormalH = pw->dipH;
+    }
+    if (pw->xdgSurface && pw->dipW > 0 && pw->dipH > 0) {
+        xdg_surface_set_window_geometry(pw->xdgSurface, 0, 0, pw->dipW, pw->dipH);
+    }
+
+    win->maximized = isMax;
+    win->fullScreen = isFull;
     win->tiling = pw->pendingTiling;
     if (win->maximized != wasMax || win->fullScreen != wasFull || sizeChanged) {
         FrameConfigured(win);
@@ -757,10 +927,12 @@ static const xdg_toplevel_listener kXdgToplevelListener = {
 static void OnXdgPopupConfigure(void* data, xdg_popup* popup, int32_t x, int32_t y,
                                  int32_t width, int32_t height) {
     (void)popup;
-    (void)x;
-    (void)y;
     auto* win = (Window*)data;
     if (!win || !win->plat) return;
+    ScreenBounds parentBounds =
+        (win->opts.parent && win->opts.parent->plat) ? WindowContentBounds(win->opts.parent) : ScreenBounds{};
+    win->plat->posX = parentBounds.x + x;
+    win->plat->posY = parentBounds.y + y;
     win->plat->pendingW = width;
     win->plat->pendingH = height;
 }
@@ -771,50 +943,117 @@ static void OnXdgPopupDone(void* data, xdg_popup* popup) {
     if (win) DestroyPlatWindow(win);
 }
 
+static void OnXdgPopupRepositioned(void* data, xdg_popup* popup, uint32_t token) {
+    (void)data;
+    (void)popup;
+    (void)token;
+}
+
 static const xdg_popup_listener kXdgPopupListener = {
     .configure = OnXdgPopupConfigure,
     .popup_done = OnXdgPopupDone,
+    .repositioned = OnXdgPopupRepositioned,
 };
 
 static void OnDecoConfigure(void* data, zxdg_toplevel_decoration_v1* deco, uint32_t mode) {
     (void)deco;
     auto* win = (Window*)data;
     if (!win || !win->plat) return;
-    win->plat->serverDecorated = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    win->dirty = true;
+    win->plat->decoConfigured = true;
+    bool srv = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    if (win->plat->serverDecorated != srv) {
+        win->plat->serverDecorated = srv;
+        win->dirty = true;
+    }
 }
 
 static const zxdg_toplevel_decoration_v1_listener kDecoListener = {
     .configure = OnDecoConfigure,
 };
 
-// ─── Surface scale ───────────────────────────────────────────────────────
+// ─── Output tracking & Surface scale ─────────────────────────────────────
 
-static void OnSurfaceEnter(void* data, wl_surface* surf, wl_output* out) {
-    (void)surf;
-    auto* win = (Window*)data;
-    if (!win || !win->plat) return;
+static WlOutputInfo* FindOutputInfo(wl_output* out) {
+    if (!out) return nullptr;
     for (int i = 0; i < len(gOutputs); i++) {
-        if (gOutputs[i].output == out) {
-            int s = gOutputs[i].scale > 0 ? gOutputs[i].scale : 1;
-            if (win->plat->scale != s) {
-                win->plat->scale = s;
-                win->plat->pxW = win->plat->dipW * s;
-                win->plat->pxH = win->plat->dipH * s;
-                win->dirty = true;
+        if (gOutputs[i] && gOutputs[i]->output == out) return gOutputs[i];
+    }
+    return nullptr;
+}
+
+static void OutputLogicalSize(const WlOutputInfo* info, int* outW, int* outH) {
+    int s = (info && info->scale > 0) ? info->scale : 1;
+    int pw = info ? info->w : 1920;
+    int ph = info ? info->h : 1080;
+    if (info && (info->transform == WL_OUTPUT_TRANSFORM_90 ||
+                 info->transform == WL_OUTPUT_TRANSFORM_270 ||
+                 info->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                 info->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270)) {
+        int tmp = pw;
+        pw = ph;
+        ph = tmp;
+    }
+    *outW = pw > 0 ? std::max(1, (pw + s - 1) / s) : 1920;
+    *outH = ph > 0 ? std::max(1, (ph + s - 1) / s) : 1080;
+}
+
+static WlOutputInfo* PrimaryOutputForWindow(Window* win) {
+    if (win && win->plat) {
+        for (int i = len(win->plat->outputs) - 1; i >= 0; i--) {
+            if (WlOutputInfo* info = FindOutputInfo(win->plat->outputs[i])) {
+                return info;
             }
-            if (gOutputs[i].refreshMHz > 0) {
-                win->plat->framePeriod = 1000.0 / (double)gOutputs[i].refreshMHz;
-            }
-            break;
+        }
+    }
+    return len(gOutputs) > 0 ? gOutputs[0] : nullptr;
+}
+
+static void UpdateWindowOutputMetrics(Window* win) {
+    if (!win || !win->plat) return;
+    PlatWindow* pw = win->plat;
+    int maxScale = 0;
+    for (int i = 0; i < len(pw->outputs); i++) {
+        if (WlOutputInfo* info = FindOutputInfo(pw->outputs[i])) {
+            int s = info->scale > 0 ? info->scale : 1;
+            if (s > maxScale) maxScale = s;
+        }
+    }
+    WlOutputInfo* primary = PrimaryOutputForWindow(win);
+    if (maxScale <= 0) {
+        maxScale = (primary && primary->scale > 0) ? primary->scale : 1;
+    }
+    if (primary && primary->refreshMHz > 0) {
+        pw->framePeriod = 1000.0 / (double)primary->refreshMHz;
+    }
+    if (pw->scale != maxScale) {
+        pw->scale = maxScale;
+        pw->pxW = pw->dipW * maxScale;
+        pw->pxH = pw->dipH * maxScale;
+        win->dirty = true;
+        if (gPointerWin == win) {
+            int edge = pw->edge;
+            pw->edge = -2;
+            SetEdgeCursor(win, edge);
         }
     }
 }
 
-static void OnSurfaceLeave(void* data, wl_surface* surf, wl_output* out) {
-    (void)data;
+static void OnSurfaceEnter(void* data, wl_surface* surf, wl_output* out) {
     (void)surf;
-    (void)out;
+    auto* win = (Window*)data;
+    if (!win || !win->plat || !out) return;
+    if (!VecContains(win->plat->outputs, out)) {
+        VecAppend(win->plat->outputs, out);
+    }
+    UpdateWindowOutputMetrics(win);
+}
+
+static void OnSurfaceLeave(void* data, wl_surface* surf, wl_output* out) {
+    (void)surf;
+    auto* win = (Window*)data;
+    if (!win || !win->plat || !out) return;
+    VecRemove(win->plat->outputs, out);
+    UpdateWindowOutputMetrics(win);
 }
 
 static const wl_surface_listener kSurfaceListener = {
@@ -823,6 +1062,17 @@ static const wl_surface_listener kSurfaceListener = {
 };
 
 // ─── Pointer & Keyboard ──────────────────────────────────────────────────
+
+static Window* ModalChildOf(Window* win) {
+    if (!win || !gWlApp) return nullptr;
+    for (int i = len(gWlApp->windows) - 1; i >= 0; i--) {
+        Window* w = gWlApp->windows[i];
+        if (w && w->modalParent == win && w->plat && w->plat->visible) {
+            return w;
+        }
+    }
+    return nullptr;
+}
 
 static void OnPointerEnter(void* data, wl_pointer* ptr, uint32_t serial, wl_surface* surf,
                            wl_fixed_t sx, wl_fixed_t sy) {
@@ -833,6 +1083,10 @@ static void OnPointerEnter(void* data, wl_pointer* ptr, uint32_t serial, wl_surf
     gPointerWin = FindWlWindow(surf);
     gPointerX = (float)wl_fixed_to_double(sx);
     gPointerY = (float)wl_fixed_to_double(sy);
+    if (!gMouseCaptureWin) {
+        gPointerButtons = 0;
+        gSwallowedButtons = 0;
+    }
     if (gPointerWin) {
         PlatSetCursor(gPointerWin, gPointerWin->cursor);
         PlatformInput in = InputMouseMove(gPointerX, gPointerY, gPointerButtons != 0,
@@ -853,6 +1107,12 @@ static void OnPointerLeave(void* data, wl_pointer* ptr, uint32_t serial, wl_surf
         if (win->plat) win->plat->edge = -1;
     }
     if (gPointerWin == win) gPointerWin = nullptr;
+    if (gMouseCaptureWin != win) {
+        gPointerButtons = 0;
+        gSwallowedButtons = 0;
+    } else if (gPointerButtons == 0) {
+        gMouseCaptureWin = nullptr;
+    }
 }
 
 static void OnPointerMotion(void* data, wl_pointer* ptr, uint32_t time, wl_fixed_t sx,
@@ -862,14 +1122,18 @@ static void OnPointerMotion(void* data, wl_pointer* ptr, uint32_t time, wl_fixed
     (void)time;
     gPointerX = (float)wl_fixed_to_double(sx);
     gPointerY = (float)wl_fixed_to_double(sy);
-    if (!gPointerWin) return;
+    Window* win = gPointerWin ? gPointerWin : gMouseCaptureWin;
+    if (!win) return;
+    if (!WindowIsEnabled(win)) return;
     MouseButton held = MouseButton::Left;
     if (gPointerButtons & 2) held = MouseButton::Right;
     else if (gPointerButtons & 4) held = MouseButton::Middle;
     PlatformInput in =
         InputMouseMove(gPointerX, gPointerY, gPointerButtons != 0, held, CurrentMods());
-    WindowDispatchInput(gPointerWin, &in);
-    SetEdgeCursor(gPointerWin, ResizeEdge(gPointerWin, gPointerX, gPointerY));
+    WindowDispatchInput(win, &in);
+    if (win == gPointerWin) {
+        SetEdgeCursor(win, ResizeEdge(win, gPointerX, gPointerY));
+    }
 }
 
 static void OnPointerButton(void* data, wl_pointer* ptr, uint32_t serial, uint32_t time,
@@ -878,6 +1142,7 @@ static void OnPointerButton(void* data, wl_pointer* ptr, uint32_t serial, uint32
     (void)ptr;
     (void)time;
     gLastPointerSerial = serial;
+    gLastInputSerial = serial;
     gLastSerial = serial;
 
     MouseButton mb = MouseButton::Left;
@@ -901,63 +1166,88 @@ static void OnPointerButton(void* data, wl_pointer* ptr, uint32_t serial, uint32
         return;
     }
 
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        gPointerButtons |= mask;
-    } else {
+    Window* win = gPointerWin ? gPointerWin : gMouseCaptureWin;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
         gPointerButtons &= ~mask;
-    }
-
-    Window* win = gPointerWin;
-    if (!win) return;
-    Modifiers mods = CurrentMods();
-
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (mb == MouseButton::Right &&
-            WindowChromeHit(win, gPointerX, gPointerY) == ClickWinCaption &&
-            win->plat && win->plat->xdgToplevel && gWlSeat) {
-            xdg_toplevel_show_window_menu(win->plat->xdgToplevel, gWlSeat, serial,
-                                          (int32_t)gPointerX, (int32_t)gPointerY);
+        if (gPointerButtons == 0 && !gPointerWin) {
+            gMouseCaptureWin = nullptr;
+        }
+        if (gSwallowedButtons & mask) {
+            gSwallowedButtons &= ~mask;
             return;
         }
-        int clicks = WindowClickCount(win, gPointerX, gPointerY, mb);
-        if (mb == MouseButton::Left) {
-            int edge = ResizeEdge(win, gPointerX, gPointerY);
-            if (edge >= 0 && win->plat && win->plat->xdgToplevel && gWlSeat) {
-                WindowCancelPointerGesture(win);
-                xdg_toplevel_resize(win->plat->xdgToplevel, gWlSeat, serial,
-                                    XdgEdgeFromDir(edge));
-                return;
-            }
-            int chrome = WindowChromeHit(win, gPointerX, gPointerY);
-            if (chrome == ClickWinMin) {
-                AppMinimize(win);
-                return;
-            }
-            if (chrome == ClickWinMax) {
-                AppToggleMaximize(win);
-                return;
-            }
-            if (chrome == ClickWinClose) {
-                AppClose(win);
-                return;
-            }
-            if (chrome == ClickWinCaption) {
-                if (clicks == 2) {
-                    AppToggleMaximize(win);
-                } else if (win->plat && win->plat->xdgToplevel && gWlSeat) {
-                    WindowCancelPointerGesture(win);
-                    xdg_toplevel_move(win->plat->xdgToplevel, gWlSeat, serial);
-                }
-                return;
-            }
-        }
-        PlatformInput in = InputMouseDown(mb, gPointerX, gPointerY, mods, clicks, false);
-        WindowDispatchInput(win, &in);
-    } else {
+        if (!win) return;
+        if (!WindowIsEnabled(win)) return;
         PlatformInput in =
-            InputMouseUp(mb, gPointerX, gPointerY, mods, WindowCurrentClickCount(win));
+            InputMouseUp(mb, gPointerX, gPointerY, CurrentMods(), WindowCurrentClickCount(win));
         WindowDispatchInput(win, &in);
+        return;
     }
+
+    if (!win) return;
+    if (!WindowIsEnabled(win)) {
+        gSwallowedButtons |= mask;
+        if (Window* modal = ModalChildOf(win)) {
+            AppActivate(modal);
+        }
+        return;
+    }
+
+    Modifiers mods = CurrentMods();
+    if (mb == MouseButton::Right &&
+        WindowChromeHit(win, gPointerX, gPointerY) == ClickWinCaption &&
+        win->plat && win->plat->xdgToplevel && gWlSeat) {
+        gSwallowedButtons |= mask;
+        gPointerButtons &= ~mask;
+        xdg_toplevel_show_window_menu(win->plat->xdgToplevel, gWlSeat, serial,
+                                      (int32_t)gPointerX, (int32_t)gPointerY);
+        return;
+    }
+    int clicks = WindowClickCount(win, gPointerX, gPointerY, mb);
+    if (mb == MouseButton::Left) {
+        int edge = ResizeEdge(win, gPointerX, gPointerY);
+        if (edge >= 0 && win->plat && win->plat->xdgToplevel && gWlSeat) {
+            gSwallowedButtons |= mask;
+            gPointerButtons &= ~mask;
+            WindowCancelPointerGesture(win);
+            xdg_toplevel_resize(win->plat->xdgToplevel, gWlSeat, serial,
+                                XdgEdgeFromDir(edge));
+            return;
+        }
+        int chrome = WindowChromeHit(win, gPointerX, gPointerY);
+        if (chrome == ClickWinMin) {
+            gSwallowedButtons |= mask;
+            gPointerButtons &= ~mask;
+            AppMinimize(win);
+            return;
+        }
+        if (chrome == ClickWinMax) {
+            gSwallowedButtons |= mask;
+            gPointerButtons &= ~mask;
+            AppToggleMaximize(win);
+            return;
+        }
+        if (chrome == ClickWinClose) {
+            gSwallowedButtons |= mask;
+            gPointerButtons &= ~mask;
+            AppClose(win);
+            return;
+        }
+        if (chrome == ClickWinCaption) {
+            gSwallowedButtons |= mask;
+            gPointerButtons &= ~mask;
+            if (clicks == 2) {
+                AppToggleMaximize(win);
+            } else if (win->plat && win->plat->xdgToplevel && gWlSeat) {
+                WindowCancelPointerGesture(win);
+                xdg_toplevel_move(win->plat->xdgToplevel, gWlSeat, serial);
+            }
+            return;
+        }
+    }
+    gPointerButtons |= mask;
+    PlatformInput in = InputMouseDown(mb, gPointerX, gPointerY, mods, clicks, false);
+    WindowDispatchInput(win, &in);
 }
 
 static void OnPointerAxis(void* data, wl_pointer* ptr, uint32_t time, uint32_t axis,
@@ -1125,9 +1415,18 @@ static void OnKeyboardKey(void* data, wl_keyboard* kb, uint32_t serial, uint32_t
     (void)data;
     (void)kb;
     (void)time;
+    gLastInputSerial = serial;
     gLastSerial = serial;
     if (!gKeyboardWin) return;
     bool down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    if (!WindowIsEnabled(gKeyboardWin)) {
+        if (down) {
+            if (Window* modal = ModalChildOf(gKeyboardWin)) {
+                AppActivate(modal);
+            }
+        }
+        return;
+    }
     DispatchWlKey(gKeyboardWin, key, down, false);
     if (down && gXkbKeymap && xkb_keymap_key_repeats(gXkbKeymap, key + 8) && gRepeatRate > 0) {
         gRepeatKey = key;
@@ -1168,19 +1467,66 @@ static const wl_keyboard_listener kKeyboardListener = {
 
 // ─── Clipboard & Drag-and-Drop (wl_data_device) ──────────────────────────
 
-static void ClearSelectionMimes() {
-    for (int i = 0; i < len(gSelectionMimes); i++) StrFree(gSelectionMimes[i]);
-    VecClear(gSelectionMimes);
+static void DestroyOfferData(wl_data_offer* offer) {
+    if (!offer) return;
+    auto* od = (WlOfferData*)wl_data_offer_get_user_data(offer);
+    if (od) {
+        VecRemove(gLiveOffers, od);
+        for (int i = 0; i < len(od->mimes); i++) StrFree(od->mimes[i]);
+        VecReset(od->mimes);
+        delete od;
+    }
+    wl_data_offer_set_user_data(offer, nullptr);
+    wl_data_offer_destroy(offer);
+}
+
+static void DestroyAllOffers() {
+    while (len(gLiveOffers) > 0) {
+        WlOfferData* od = gLiveOffers[len(gLiveOffers) - 1];
+        wl_data_offer* offer = od ? od->offer : nullptr;
+        if (offer) {
+            DestroyOfferData(offer);
+        } else {
+            VecPop(gLiveOffers);
+            delete od;
+        }
+    }
+    gSelectionOffer = nullptr;
+    gDndOffer = nullptr;
+    gDndHasUri = false;
+}
+
+static void CancelAsyncDnd() {
+    if (gAsyncDnd.fd >= 0) {
+        close(gAsyncDnd.fd);
+        gAsyncDnd.fd = -1;
+    }
+    if (gAsyncDnd.offer) {
+        DestroyOfferData(gAsyncDnd.offer);
+        gAsyncDnd.offer = nullptr;
+    }
+    gAsyncDnd.win = nullptr;
+    gAsyncDnd.deadline = 0.0;
+    VecClear(gAsyncDnd.buf);
 }
 
 static void OnDataOfferMime(void* data, wl_data_offer* offer, const char* mime) {
-    (void)data;
-    if (offer == gDndOffer) {
-        if (mime && strcmp(mime, "text/uri-list") == 0) gDndHasUri = true;
-        return;
+    auto* od = (WlOfferData*)data;
+    if (!od || !mime) return;
+    Str m(mime);
+    bool dup = false;
+    for (int i = 0; i < len(od->mimes); i++) {
+        if (StrEq(od->mimes[i], m)) {
+            dup = true;
+            break;
+        }
     }
-    if (mime) {
-        VecAppend(gSelectionMimes, StrDup(Str(mime)));
+    if (!dup) {
+        VecAppend(od->mimes, StrDup(m));
+    }
+    if (strcmp(mime, "text/uri-list") == 0) {
+        od->hasUriList = true;
+        if (offer == gDndOffer) gDndHasUri = true;
     }
 }
 
@@ -1204,7 +1550,11 @@ static const wl_data_offer_listener kDataOfferListener = {
 static void OnDataDeviceOffer(void* data, wl_data_device* dev, wl_data_offer* offer) {
     (void)data;
     (void)dev;
-    wl_data_offer_add_listener(offer, &kDataOfferListener, nullptr);
+    if (!offer) return;
+    auto* od = new WlOfferData();
+    od->offer = offer;
+    VecAppend(gLiveOffers, od);
+    wl_data_offer_add_listener(offer, &kDataOfferListener, od);
 }
 
 static Str ReadOfferFd(wl_data_offer* offer, const char* mime) {
@@ -1214,33 +1564,155 @@ static Str ReadOfferFd(wl_data_offer* offer, const char* mime) {
     wl_data_offer_receive(offer, mime, fds[1]);
     wl_display_flush(gWlDisplay);
     close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+
+    constexpr double kInitialTimeoutS = 0.5;
+    constexpr double kIdleTimeoutS = 2.5;
+    constexpr double kTotalTimeoutS = 5.0;
+    constexpr int kMaxBytes = 64 * 1024 * 1024;
+
+    double start = TimeNow();
+    double hardDeadline = start + kTotalTimeoutS;
+    double idleDeadline = start + kInitialTimeoutS;
 
     StrBuilder sb;
-    char buf[4096];
-    for (;;) {
+    char buf[8192];
+    bool eof = false;
+    bool failed = false;
+
+    while (!eof && !failed) {
+        double now = TimeNow();
+        double limit = std::min(hardDeadline, idleDeadline);
+        if (now >= limit) {
+            failed = true;
+            break;
+        }
+        int waitMs = std::max(1, (int)((limit - now) * 1000.0));
         struct pollfd pfd = {fds[0], POLLIN, 0};
-        int pr = poll(&pfd, 1, 1000);
-        if (pr <= 0) break;
-        ssize_t n = read(fds[0], buf, sizeof(buf));
-        if (n > 0) sb.Append(Str(buf, (int)n));
-        else if (n == 0 || errno != EINTR) break;
+        int pr = poll(&pfd, 1, waitMs);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            failed = true;
+            break;
+        }
+        if (pr == 0) {
+            failed = true;
+            break;
+        }
+        for (;;) {
+            ssize_t n = read(fds[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (len(sb) + n > kMaxBytes) {
+                    failed = true;
+                    break;
+                }
+                sb.Append(Str(buf, (int)n));
+                idleDeadline = TimeNow() + kIdleTimeoutS;
+            } else if (n == 0) {
+                eof = true;
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                failed = true;
+                break;
+            }
+        }
+        if (!eof && !failed && (pfd.revents & (POLLERR | POLLNVAL))) {
+            failed = true;
+            break;
+        }
     }
     close(fds[0]);
+    if (!eof || failed) {
+        return {};
+    }
     return StrDup(Str(sb.els, len(sb)));
+}
+
+static void PumpAsyncDnd() {
+    if (gAsyncDnd.fd < 0) return;
+    constexpr int kMaxDndBytes = 4 * 1024 * 1024;
+    char buf[4096];
+    bool eof = false;
+    bool failed = false;
+
+    for (;;) {
+        ssize_t n = read(gAsyncDnd.fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (len(gAsyncDnd.buf) + n > kMaxDndBytes) {
+                failed = true;
+                break;
+            }
+            gAsyncDnd.buf.Append(Str(buf, (int)n));
+            gAsyncDnd.deadline = TimeNow() + 2.5;
+        } else if (n == 0) {
+            eof = true;
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            failed = true;
+            break;
+        }
+    }
+
+    if (!eof && !failed && TimeNow() >= gAsyncDnd.deadline) {
+        failed = true;
+    }
+    if (!eof && !failed) return;
+
+    Window* target = gAsyncDnd.win;
+    bool targetAlive = target && gWlApp && VecContains(gWlApp->windows, target) && target->plat;
+    if (eof && !failed && targetAlive && len(gAsyncDnd.buf) > 0) {
+        Str raw(gAsyncDnd.buf.els, len(gAsyncDnd.buf));
+        Arena* scratch = ArenaNew();
+        Str list = FileUriListToPaths(scratch, raw);
+        Str owned = len(list) > 0 ? StrDup(list) : Str{};
+        if (len(owned) > 0) {
+            PlatformInput enterIn =
+                InputFileDrop(FileDropPhase::Entered, gAsyncDnd.x, gAsyncDnd.y, owned);
+            WindowDispatchInput(target, &enterIn);
+            if (gWlApp && VecContains(gWlApp->windows, target) && target->plat) {
+                PlatformInput dropIn =
+                    InputFileDrop(FileDropPhase::Submit, gAsyncDnd.x, gAsyncDnd.y, {});
+                WindowDispatchInput(target, &dropIn);
+            }
+        }
+        StrFree(owned);
+        ArenaDelete(scratch);
+    }
+    if (gAsyncDnd.offer && gWlDataMgrVersion >= 3 && eof && !failed) {
+        wl_data_offer_finish(gAsyncDnd.offer);
+        wl_display_flush(gWlDisplay);
+    }
+    CancelAsyncDnd();
 }
 
 static void OnDataDeviceEnter(void* data, wl_data_device* dev, uint32_t serial, wl_surface* surf,
                               wl_fixed_t x, wl_fixed_t y, wl_data_offer* offer) {
     (void)data;
     (void)dev;
+    if (gDndOffer && gDndOffer != offer) {
+        DestroyOfferData(gDndOffer);
+    }
     gDndOffer = offer;
     gDndWin = FindWlWindow(surf);
     gDndX = (float)wl_fixed_to_double(x);
     gDndY = (float)wl_fixed_to_double(y);
+    auto* od = offer ? (WlOfferData*)wl_data_offer_get_user_data(offer) : nullptr;
+    gDndHasUri = od ? od->hasUriList : false;
     if (offer) {
         wl_data_offer_accept(offer, serial, gDndHasUri ? "text/uri-list" : nullptr);
-        wl_data_offer_set_actions(offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
-                                  WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        if (gWlDataMgrVersion >= 3) {
+            uint32_t act = gDndHasUri ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                                      : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
+            wl_data_offer_set_actions(offer, act, act);
+        }
     }
 }
 
@@ -1251,8 +1723,11 @@ static void OnDataDeviceLeave(void* data, wl_data_device* dev) {
         PlatformInput in = InputFileDrop(FileDropPhase::Exited, gDndX, gDndY, {});
         WindowDispatchInput(gDndWin, &in);
     }
+    if (gDndOffer) {
+        DestroyOfferData(gDndOffer);
+        gDndOffer = nullptr;
+    }
     gDndWin = nullptr;
-    gDndOffer = nullptr;
     gDndHasUri = false;
 }
 
@@ -1272,25 +1747,30 @@ static void OnDataDeviceMotion(void* data, wl_data_device* dev, uint32_t time, w
 static void OnDataDeviceDrop(void* data, wl_data_device* dev) {
     (void)data;
     (void)dev;
-    if (gDndWin && gDndOffer && gDndHasUri) {
-        Str raw = ReadOfferFd(gDndOffer, "text/uri-list");
-        if (len(raw) > 0) {
-            Arena* scratch = ArenaNew();
-            Str list = FileUriListToPaths(scratch, raw);
-            Str owned = len(list) > 0 ? StrDup(list) : Str{};
-            if (len(owned) > 0) {
-                PlatformInput enterIn = InputFileDrop(FileDropPhase::Entered, gDndX, gDndY, owned);
-                WindowDispatchInput(gDndWin, &enterIn);
-                PlatformInput dropIn = InputFileDrop(FileDropPhase::Submit, gDndX, gDndY, {});
-                WindowDispatchInput(gDndWin, &dropIn);
-            }
-            StrFree(owned);
-            ArenaDelete(scratch);
+    if (gDndWin && gDndOffer && gDndHasUri && gWlDisplay) {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            CancelAsyncDnd();
+            wl_data_offer_receive(gDndOffer, "text/uri-list", fds[1]);
+            wl_display_flush(gWlDisplay);
+            close(fds[1]);
+            fcntl(fds[0], F_SETFL, O_NONBLOCK);
+            gAsyncDnd.fd = fds[0];
+            gAsyncDnd.offer = gDndOffer;
+            gAsyncDnd.win = gDndWin;
+            gAsyncDnd.x = gDndX;
+            gAsyncDnd.y = gDndY;
+            gAsyncDnd.deadline = TimeNow() + 5.0;
+            gDndOffer = nullptr;
+            gDndWin = nullptr;
+            gDndHasUri = false;
+            return;
         }
-        StrFree(raw);
-        wl_data_offer_finish(gDndOffer);
     }
-    gDndOffer = nullptr;
+    if (gDndOffer) {
+        DestroyOfferData(gDndOffer);
+        gDndOffer = nullptr;
+    }
     gDndWin = nullptr;
     gDndHasUri = false;
 }
@@ -1299,10 +1779,9 @@ static void OnDataDeviceSelection(void* data, wl_data_device* dev, wl_data_offer
     (void)data;
     (void)dev;
     if (gSelectionOffer && gSelectionOffer != offer) {
-        wl_data_offer_destroy(gSelectionOffer);
+        DestroyOfferData(gSelectionOffer);
     }
     gSelectionOffer = offer;
-    if (!offer) ClearSelectionMimes();
 }
 
 static const wl_data_device_listener kDataDeviceListener = {
@@ -1313,6 +1792,47 @@ static const wl_data_device_listener kDataDeviceListener = {
     .drop = OnDataDeviceDrop,
     .selection = OnDataDeviceSelection,
 };
+
+struct ClipboardSendJob {
+    int fd = -1;
+    char* data = nullptr;
+    size_t size = 0;
+};
+
+static void* ClipboardSendThread(void* arg) {
+    auto* job = (ClipboardSendJob*)arg;
+    sigset_t pipeSig;
+    sigemptyset(&pipeSig);
+    sigaddset(&pipeSig, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipeSig, nullptr);
+
+    fcntl(job->fd, F_SETFL, O_NONBLOCK);
+    size_t written = 0;
+    while (written < job->size) {
+        struct pollfd pfd = {job->fd, POLLOUT, 0};
+        int pr = poll(&pfd, 1, 5000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+        ssize_t n = write(job->fd, job->data + written, job->size - written);
+        if (n > 0) {
+            written += (size_t)n;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(job->fd);
+    free(job->data);
+    delete job;
+    gActiveSendThreads.fetch_sub(1, std::memory_order_relaxed);
+    return nullptr;
+}
 
 static void OnDataSourceSend(void* data, wl_data_source* src, const char* mime, int32_t fd) {
     (void)data;
@@ -1326,15 +1846,35 @@ static void OnDataSourceSend(void* data, wl_data_source* src, const char* mime, 
     } else if (mime && strcmp(mime, "text/uri-list") == 0) {
         payload = gClipboardPaths;
     }
-    if (payload.s && len(payload) > 0) {
-        ssize_t written = 0;
-        while (written < len(payload)) {
-            ssize_t n = write(fd, payload.s + written, (size_t)(len(payload) - written));
-            if (n <= 0) break;
-            written += n;
-        }
+    if (!payload.s || len(payload) <= 0) {
+        close(fd);
+        return;
     }
-    close(fd);
+    if (gActiveSendThreads.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        gActiveSendThreads.fetch_sub(1, std::memory_order_relaxed);
+        close(fd);
+        return;
+    }
+    auto* job = new ClipboardSendJob();
+    job->fd = fd;
+    job->size = (size_t)len(payload);
+    job->data = (char*)malloc(job->size);
+    if (!job->data) {
+        gActiveSendThreads.fetch_sub(1, std::memory_order_relaxed);
+        close(fd);
+        delete job;
+        return;
+    }
+    memcpy(job->data, payload.s, job->size);
+    pthread_t th;
+    if (pthread_create(&th, nullptr, ClipboardSendThread, job) == 0) {
+        pthread_detach(th);
+    } else {
+        gActiveSendThreads.fetch_sub(1, std::memory_order_relaxed);
+        close(fd);
+        free(job->data);
+        delete job;
+    }
 }
 
 static void OnDataSourceCancelled(void* data, wl_data_source* src) {
@@ -1447,8 +1987,11 @@ bool PlatClipboardSetPaths(Window* win, Str paths, bool cut) {
 }
 
 static bool SelectionHasMime(const char* mime) {
-    for (int i = 0; i < len(gSelectionMimes); i++) {
-        if (StrEq(gSelectionMimes[i], mime)) return true;
+    if (!gSelectionOffer || !mime) return false;
+    auto* od = (WlOfferData*)wl_data_offer_get_user_data(gSelectionOffer);
+    if (!od) return false;
+    for (int i = 0; i < len(od->mimes); i++) {
+        if (StrEq(od->mimes[i], mime)) return true;
     }
     return false;
 }
@@ -1551,16 +2094,18 @@ static void OnOutputGeometry(void* data, wl_output* out, int32_t x, int32_t y, i
     (void)subpixel;
     (void)make;
     (void)model;
-    (void)transform;
     auto* info = (WlOutputInfo*)data;
+    if (!info) return;
     info->x = x;
     info->y = y;
+    info->transform = transform;
 }
 
 static void OnOutputMode(void* data, wl_output* out, uint32_t flags, int32_t w, int32_t h,
                          int32_t refresh) {
     (void)out;
     auto* info = (WlOutputInfo*)data;
+    if (!info) return;
     if (flags & WL_OUTPUT_MODE_CURRENT) {
         info->w = w;
         info->h = h;
@@ -1570,12 +2115,19 @@ static void OnOutputMode(void* data, wl_output* out, uint32_t flags, int32_t w, 
 
 static void OnOutputDone(void* data, wl_output* out) {
     (void)data;
-    (void)out;
+    if (!gWlApp) return;
+    for (Window* w : gWlApp->windows) {
+        if (!w || !w->plat) continue;
+        if (VecContains(w->plat->outputs, out) || len(w->plat->outputs) == 0) {
+            UpdateWindowOutputMetrics(w);
+        }
+    }
 }
 
 static void OnOutputScale(void* data, wl_output* out, int32_t factor) {
     (void)out;
     auto* info = (WlOutputInfo*)data;
+    if (!info) return;
     info->scale = factor > 0 ? factor : 1;
 }
 
@@ -1596,17 +2148,28 @@ static void OnRegistryGlobal(void* data, wl_registry* reg, uint32_t name, const 
         gWlShm = (wl_shm*)wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         uint32_t v = version < 5 ? version : 5;
+        gXdgWmBaseVersion = v;
         gXdgWmBase = (xdg_wm_base*)wl_registry_bind(reg, name, &xdg_wm_base_interface, v);
         xdg_wm_base_add_listener(gXdgWmBase, &kXdgWmBaseListener, nullptr);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
         gXdgDecoMgr = (zxdg_decoration_manager_v1*)wl_registry_bind(
             reg, name, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0) {
+        gXdgActivation =
+            (xdg_activation_v1*)wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
+    } else if (strcmp(iface, xdg_wm_dialog_v1_interface.name) == 0) {
+        gXdgDialogWm =
+            (xdg_wm_dialog_v1*)wl_registry_bind(reg, name, &xdg_wm_dialog_v1_interface, 1);
+    } else if (strcmp(iface, wp_alpha_modifier_v1_interface.name) == 0) {
+        gAlphaModifierMgr = (wp_alpha_modifier_v1*)wl_registry_bind(
+            reg, name, &wp_alpha_modifier_v1_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         uint32_t v = version < 5 ? version : 5;
         gWlSeat = (wl_seat*)wl_registry_bind(reg, name, &wl_seat_interface, v);
         wl_seat_add_listener(gWlSeat, &kSeatListener, nullptr);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         uint32_t v = version < 3 ? version : 3;
+        gWlDataMgrVersion = v;
         gWlDataMgr = (wl_data_device_manager*)wl_registry_bind(
             reg, name, &wl_data_device_manager_interface, v);
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
@@ -1614,11 +2177,11 @@ static void OnRegistryGlobal(void* data, wl_registry* reg, uint32_t name, const 
             reg, name, &wp_cursor_shape_manager_v1_interface, 1);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         uint32_t v = version < 3 ? version : 3;
-        WlOutputInfo info = {};
-        info.name = name;
-        info.output = (wl_output*)wl_registry_bind(reg, name, &wl_output_interface, v);
+        auto* info = new WlOutputInfo();
+        info->name = name;
+        info->output = (wl_output*)wl_registry_bind(reg, name, &wl_output_interface, v);
         VecAppend(gOutputs, info);
-        wl_output_add_listener(info.output, &kOutputListener, &gOutputs[len(gOutputs) - 1]);
+        wl_output_add_listener(info->output, &kOutputListener, info);
     }
 }
 
@@ -1626,10 +2189,27 @@ static void OnRegistryGlobalRemove(void* data, wl_registry* reg, uint32_t name) 
     (void)data;
     (void)reg;
     for (int i = 0; i < len(gOutputs); i++) {
-        if (gOutputs[i].name == name) {
-            if (gOutputs[i].output) wl_output_destroy(gOutputs[i].output);
+        if (gOutputs[i] && gOutputs[i]->name == name) {
+            WlOutputInfo* info = gOutputs[i];
+            wl_output* removedOut = info->output;
             gOutputs[i] = gOutputs[len(gOutputs) - 1];
             VecPop(gOutputs);
+            if (gWlApp) {
+                for (Window* w : gWlApp->windows) {
+                    if (w && w->plat) {
+                        VecRemove(w->plat->outputs, removedOut);
+                    }
+                }
+            }
+            if (removedOut) wl_output_destroy(removedOut);
+            delete info;
+            if (gWlApp) {
+                for (Window* w : gWlApp->windows) {
+                    if (w && w->plat) {
+                        UpdateWindowOutputMetrics(w);
+                    }
+                }
+            }
             break;
         }
     }
@@ -1647,14 +2227,14 @@ int PlatDoubleClickMs() {
 }
 
 uint64_t PlatWindowDisplay(Window* win) {
-    (void)win;
-    return len(gOutputs) > 0 ? (uint64_t)gOutputs[0].name : 0;
+    WlOutputInfo* out = PrimaryOutputForWindow(win);
+    return out ? (uint64_t)out->name : 0;
 }
 
 double PlatDisplayRefreshPeriod(uint64_t display) {
     for (int i = 0; i < len(gOutputs); i++) {
-        if ((uint64_t)gOutputs[i].name == display && gOutputs[i].refreshMHz > 0) {
-            return 1000.0 / (double)gOutputs[i].refreshMHz;
+        if (gOutputs[i] && (uint64_t)gOutputs[i]->name == display && gOutputs[i]->refreshMHz > 0) {
+            return 1000.0 / (double)gOutputs[i]->refreshMHz;
         }
     }
     return 1.0 / 60.0;
@@ -1675,7 +2255,7 @@ void PlatAccessibilityAddWindowRoot(Window* win) {
     AccessibilityNode root;
     root.info.role = AccessibilityRole::Window;
     root.info.label = StrDup(win->frameArena, win->plat->accessibilityTitle);
-    root.bounds = {0, 0, (float)win->plat->pxW, (float)win->plat->pxH};
+    root.bounds = {0, 0, (float)win->plat->dipW, (float)win->plat->dipH};
     if (!VecInsertAt(win->accessibility, 0, root)) return;
     for (int i = 1; i < len(win->accessibility); i++) {
         ++win->accessibility[i].parent;
@@ -1691,8 +2271,8 @@ bool PlatAccessibilityWanted(Window* win) {
     return win && win->plat && AccessibilityLinuxReady();
 }
 Point AccessibilityLinuxWindowOrigin(Window* win) {
-    (void)win;
-    return {0, 0};
+    if (!win || !win->plat) return {0, 0};
+    return {(float)win->plat->posX, (float)win->plat->posY};
 }
 
 bool PlatReduceMotion() {
@@ -1733,8 +2313,11 @@ static void XdgOpen(const char* target) {
 
 void OpenUrl(Str url) {
     if (!url.s || len(url) <= 0 || OpenExternalHooked(url, false)) return;
-    TempStr value = StrDupTemp(len(url) < 1023 ? url : Str(url.s, 1023));
-    XdgOpen(value.s);
+    Str value = StrDup(url);
+    if (value.s) {
+        XdgOpen(value.s);
+        StrFree(value);
+    }
 }
 
 void OpenPath(Str path) {
@@ -1823,7 +2406,16 @@ struct PortalResponseState {
     bool done = false;
     uint32_t code = 2;
     StrBuilder paths;
+    Str chosenFilterName = {};
+    Vec<Str> chosenFilterPats;
 };
+
+static void FreePortalResponseState(PortalResponseState& st) {
+    StrFree(st.chosenFilterName);
+    st.chosenFilterName = {};
+    for (int i = 0; i < len(st.chosenFilterPats); i++) StrFree(st.chosenFilterPats[i]);
+    VecReset(st.chosenFilterPats);
+}
 
 static void OnPortalFileChooserResponse(GDBusConnection* conn, const gchar* sender,
                                         const gchar* objPath, const gchar* iface,
@@ -1856,9 +2448,57 @@ static void OnPortalFileChooserResponse(GDBusConnection* conn, const gchar* send
             }
             g_variant_unref(uris);
         }
+        GVariant* cf =
+            g_variant_lookup_value(results, "current_filter", G_VARIANT_TYPE("(sa(us))"));
+        if (cf) {
+            const gchar* cfName = nullptr;
+            GVariant* cfPats = nullptr;
+            g_variant_get(cf, "(&s@a(us))", &cfName, &cfPats);
+            if (cfName) {
+                StrFree(st->chosenFilterName);
+                st->chosenFilterName = StrDup(Str(cfName));
+            }
+            if (cfPats) {
+                GVariantIter piter;
+                guint32 kind = 0;
+                const gchar* pat = nullptr;
+                g_variant_iter_init(&piter, cfPats);
+                while (g_variant_iter_next(&piter, "(u&s)", &kind, &pat)) {
+                    (void)kind;
+                    if (pat && pat[0]) {
+                        VecAppend(st->chosenFilterPats, StrDup(Str(pat)));
+                    }
+                }
+                g_variant_unref(cfPats);
+            }
+            g_variant_unref(cf);
+        }
     }
     if (results) g_variant_unref(results);
     st->done = true;
+}
+
+static GVariant* BuildPortalFilter(const PathFilter& f) {
+    TempStr name = StrDupTemp(len(f.name) > 0 ? f.name : StrL("All files"));
+    GVariantBuilder pats;
+    g_variant_builder_init(&pats, G_VARIANT_TYPE("a(us)"));
+    int start = 0;
+    int nAdded = 0;
+    for (int j = 0; j <= len(f.patterns); j++) {
+        if (j < len(f.patterns) && f.patterns.s[j] != ';' && f.patterns.s[j] != ' ') {
+            continue;
+        }
+        if (j > start) {
+            TempStr pat = StrDupTemp(Str(f.patterns.s + start, j - start));
+            g_variant_builder_add(&pats, "(us)", (guint32)0, pat.s);
+            nAdded++;
+        }
+        start = j + 1;
+    }
+    if (nAdded == 0) {
+        g_variant_builder_add(&pats, "(us)", (guint32)0, "*");
+    }
+    return g_variant_new("(s@a(us))", name.s, g_variant_builder_end(&pats));
 }
 
 static GVariant* BuildPortalFilters(const PathFilters& filters) {
@@ -1867,28 +2507,93 @@ static GVariant* BuildPortalFilters(const PathFilters& filters) {
     g_variant_builder_init(&list, G_VARIANT_TYPE("a(sa(us))"));
     for (int32_t i = 0; i < filters.count; i++) {
         const PathFilter& f = filters.items[DialogFilterAt(filters, i)];
-        TempStr name = StrDupTemp(len(f.name) > 0 ? f.name : StrL("All files"));
-        GVariantBuilder pats;
-        g_variant_builder_init(&pats, G_VARIANT_TYPE("a(us)"));
-        int start = 0;
-        int nAdded = 0;
-        for (int j = 0; j <= len(f.patterns); j++) {
-            if (j < len(f.patterns) && f.patterns.s[j] != ';' && f.patterns.s[j] != ' ') {
-                continue;
-            }
-            if (j > start) {
-                TempStr pat = StrDupTemp(Str(f.patterns.s + start, j - start));
-                g_variant_builder_add(&pats, "(us)", (guint32)0, pat.s);
-                nAdded++;
-            }
-            start = j + 1;
-        }
-        if (nAdded == 0) {
-            g_variant_builder_add(&pats, "(us)", (guint32)0, "*");
-        }
-        g_variant_builder_add(&list, "(sa(us))", name.s, &pats);
+        g_variant_builder_add_value(&list, BuildPortalFilter(f));
     }
     return g_variant_builder_end(&list);
+}
+
+static bool FilterPatternsEqual(const PathFilter& f, const Vec<Str>& gotPats) {
+    int start = 0;
+    int idx = 0;
+    int nFound = 0;
+    for (int j = 0; j <= len(f.patterns); j++) {
+        if (j < len(f.patterns) && f.patterns.s[j] != ';' && f.patterns.s[j] != ' ') continue;
+        if (j > start) {
+            Str pat(f.patterns.s + start, j - start);
+            if (idx >= len(gotPats) || !StrEq(gotPats[idx], pat)) return false;
+            idx++;
+            nFound++;
+        }
+        start = j + 1;
+    }
+    if (nFound == 0) {
+        return len(gotPats) == 1 && StrEq(gotPats[0], "*");
+    }
+    return idx == len(gotPats);
+}
+
+static bool PathMatchesFilterPattern(Str filename, Str pat, bool allowWildcardAll) {
+    if (len(pat) == 0) return false;
+    if (StrEq(pat, "*") || StrEq(pat, "*.*")) return allowWildcardAll;
+    if (pat.s[0] == '*' && len(pat) > 1) {
+        Str suffix(pat.s + 1, len(pat) - 1);
+        if (len(filename) >= len(suffix)) {
+            Str tail(filename.s + len(filename) - len(suffix), len(suffix));
+            return StrEqI(tail, suffix);
+        }
+    }
+    return false;
+}
+
+static int32_t MatchPortalChosenFilter(const PathFilters& filters, Str cfName,
+                                       const Vec<Str>& cfPats, Str paths) {
+    if (filters.count <= 0 || !filters.items) return -1;
+    if (len(cfName) > 0) {
+        for (int32_t i = 0; i < filters.count; i++) {
+            const PathFilter& f = filters.items[i];
+            Str fname = len(f.name) > 0 ? f.name : StrL("All files");
+            if (StrEq(fname, cfName) && FilterPatternsEqual(f, cfPats)) {
+                return i;
+            }
+        }
+        for (int32_t i = 0; i < filters.count; i++) {
+            const PathFilter& f = filters.items[i];
+            Str fname = len(f.name) > 0 ? f.name : StrL("All files");
+            if (StrEq(fname, cfName)) {
+                return i;
+            }
+        }
+    }
+    // Fallback if portal omitted current_filter: match first selected path's extension.
+    if (len(paths) > 0) {
+        Str first = paths;
+        for (int k = 0; k < len(paths); k++) {
+            if (paths.s[k] == '\n') {
+                first = Str(paths.s, k);
+                break;
+            }
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            bool allowAll = (pass == 1);
+            for (int32_t i = 0; i < filters.count; i++) {
+                const PathFilter& f = filters.items[i];
+                int start = 0;
+                for (int j = 0; j <= len(f.patterns); j++) {
+                    if (j < len(f.patterns) && f.patterns.s[j] != ';' && f.patterns.s[j] != ' ') {
+                        continue;
+                    }
+                    if (j > start) {
+                        Str pat(f.patterns.s + start, j - start);
+                        if (PathMatchesFilterPattern(first, pat, allowAll)) {
+                            return i;
+                        }
+                    }
+                    start = j + 1;
+                }
+            }
+        }
+    }
+    return -1;
 }
 
 static TempStr RunPortalFileChooserTemp(bool isSave, Str title, Str dir, Str suggestedName,
@@ -1945,10 +2650,13 @@ static TempStr RunPortalFileChooserTemp(bool isSave, Str title, Str dir, Str sug
         g_variant_builder_add(&optsBuilder, "{sv}", "current_folder",
                               g_variant_new_bytestring(d.s));
     }
-    if (!dirsOnly) {
+    if (!dirsOnly && filters.count > 0) {
         if (GVariant* pf = BuildPortalFilters(filters)) {
             g_variant_builder_add(&optsBuilder, "{sv}", "filters", pf);
         }
+        const PathFilter& initFilter = filters.items[DialogFilterAt(filters, 0)];
+        g_variant_builder_add(&optsBuilder, "{sv}", "current_filter",
+                              BuildPortalFilter(initFilter));
     }
 
     TempStr titleZ = StrDupTemp(len(title) > 0 ? title : (isSave ? StrL("Save File") : StrL("Open")));
@@ -1967,6 +2675,7 @@ static TempStr RunPortalFileChooserTemp(bool isSave, Str title, Str dir, Str sug
         }
         g_dbus_connection_signal_unsubscribe(bus, subId);
         g_object_unref(bus);
+        FreePortalResponseState(state);
         return {};
     }
 
@@ -1988,16 +2697,24 @@ static TempStr RunPortalFileChooserTemp(bool isSave, Str title, Str dir, Str sug
         }
         if (state.done) break;
         if (gWlDisplay) {
+            if (wl_display_get_error(gWlDisplay) != 0) break;
             if (wl_display_prepare_read(gWlDisplay) == 0) {
-                wl_display_flush(gWlDisplay);
+                if (wl_display_flush(gWlDisplay) < 0 && errno != EAGAIN) {
+                    wl_display_cancel_read(gWlDisplay);
+                    break;
+                }
                 struct pollfd pfd = {wlFd, POLLIN, 0};
-                if (poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLIN)) {
-                    wl_display_read_events(gWlDisplay);
+                int pr = poll(&pfd, 1, 20);
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    if (wl_display_read_events(gWlDisplay) < 0) break;
+                } else if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    wl_display_cancel_read(gWlDisplay);
+                    break;
                 } else {
                     wl_display_cancel_read(gWlDisplay);
                 }
             }
-            wl_display_dispatch_pending(gWlDisplay);
+            if (wl_display_dispatch_pending(gWlDisplay) < 0) break;
         } else {
             g_main_context_iteration(nullptr, TRUE);
         }
@@ -2005,9 +2722,26 @@ static TempStr RunPortalFileChooserTemp(bool isSave, Str title, Str dir, Str sug
 
     g_dbus_connection_signal_unsubscribe(bus, subId);
     g_object_unref(bus);
+
+    // Portal Response codes: 0 = success, 1 = user cancelled, 2+ = error/failure.
+    if (!state.done || (state.code != 0 && state.code != 1)) {
+        *failedOut = true;
+        FreePortalResponseState(state);
+        return {};
+    }
     *failedOut = false;
-    if (state.code != 0 || len(state.paths) == 0) return {};
-    return StrDupTemp(Str(state.paths.els, len(state.paths)));
+    if (state.code == 1 || len(state.paths) == 0) {
+        FreePortalResponseState(state);
+        return {};
+    }
+    Str picked(state.paths.els, len(state.paths));
+    if (filters.chosen) {
+        *filters.chosen = MatchPortalChosenFilter(filters, state.chosenFilterName,
+                                                  state.chosenFilterPats, picked);
+    }
+    TempStr result = StrDupTemp(picked);
+    FreePortalResponseState(state);
+    return result;
 }
 
 static TempStr RunPathDialogTemp(DialogArgv* zenity, DialogArgv* kdialog, int maxBytes,
@@ -2102,7 +2836,10 @@ TempStr PromptForNewPathTemp(Window* win, const NewPathPrompt& opts) {
     TempStr portalPath = RunPortalFileChooserTemp(true, opts.title, opts.directory,
                                                   opts.suggestedName, false, false, opts.filters,
                                                   &portalFailed);
-    if (!portalFailed) return portalPath;
+    if (!portalFailed) {
+        if (len(portalPath) == 0) return {};
+        return PathWithDefaultExtTemp(portalPath, opts.defaultExt);
+    }
 
     DialogArgv zenity;
     zenity.Add("zenity");
@@ -2125,12 +2862,17 @@ TempStr PromptForNewPathTemp(Window* win, const NewPathPrompt& opts) {
     kdialog.Add("--getsavefilename");
     kdialog.Add(len(opts.directory) > 0 ? opts.directory : Str("."));
     if (len(kfilter) > 0) kdialog.Add(Str(kfilter.els, len(kfilter)));
-    return RunPathDialogTemp(&zenity, &kdialog, kMaxPath - 1, &gLastPromptFailed);
+    TempStr path = RunPathDialogTemp(&zenity, &kdialog, kMaxPath - 1, &gLastPromptFailed);
+    if (len(path) == 0) return {};
+    return PathWithDefaultExtTemp(path, opts.defaultExt);
 }
 
 void PlatSetMouseCapture(Window* win, bool capture) {
-    (void)win;
-    (void)capture;
+    if (capture) {
+        gMouseCaptureWin = win;
+    } else if (gMouseCaptureWin == win) {
+        gMouseCaptureWin = nullptr;
+    }
 }
 
 void AppQuit(Window* win) {
@@ -2165,35 +2907,138 @@ TempStr WindowCapturePngTemp(Window* win, Str path, bool allWindows) {
     return WindowCaptureOkTemp(pw->pxW, pw->pxH, 1, 1, 0);
 }
 
+static void OnActivationTokenDone(void* data, xdg_activation_token_v1* tok, const char* tokenStr) {
+    auto* req = (WlActivationReq*)data;
+    if (req) {
+        VecRemove(gPendingActivations, req);
+        Window* target = req->targetWin;
+        bool alive = target && gWlApp && VecContains(gWlApp->windows, target) &&
+                     target->plat && target->plat->surface;
+        if (alive && gXdgActivation && tokenStr && tokenStr[0]) {
+            xdg_activation_v1_activate(gXdgActivation, tokenStr, target->plat->surface);
+            wl_display_flush(gWlDisplay);
+        }
+        delete req;
+    }
+    xdg_activation_token_v1_destroy(tok);
+}
+
+static const xdg_activation_token_v1_listener kActivationTokenListener = {
+    .done = OnActivationTokenDone,
+};
+
+static void RequestActivation(Window* win) {
+    if (!win || !win->plat || !win->plat->surface || !gXdgActivation || !gWlDisplay) return;
+    xdg_activation_token_v1* tok = xdg_activation_v1_get_activation_token(gXdgActivation);
+    if (!tok) return;
+    auto* req = new WlActivationReq();
+    req->token = tok;
+    req->targetWin = win;
+    VecAppend(gPendingActivations, req);
+    xdg_activation_token_v1_add_listener(tok, &kActivationTokenListener, req);
+    xdg_activation_token_v1_set_app_id(tok, "sumatrapdf");
+    wl_surface* srcSurf = nullptr;
+    if (gKeyboardWin && gKeyboardWin->plat) srcSurf = gKeyboardWin->plat->surface;
+    else if (gPointerWin && gPointerWin->plat) srcSurf = gPointerWin->plat->surface;
+    else if (win->opts.parent && win->opts.parent->plat) srcSurf = win->opts.parent->plat->surface;
+    if (srcSurf) {
+        xdg_activation_token_v1_set_surface(tok, srcSurf);
+    }
+    uint32_t serial = gLastInputSerial ? gLastInputSerial : gLastSerial;
+    if (gWlSeat && serial) {
+        xdg_activation_token_v1_set_serial(tok, serial, gWlSeat);
+    }
+    xdg_activation_token_v1_commit(tok);
+    wl_display_flush(gWlDisplay);
+}
+
 void AppActivate(Window* win) {
-    (void)win;
+    if (!win || !win->plat) return;
+    RequestActivation(win);
 }
 
 void AppMinimize(Window* win) {
     if (win && win->plat && win->plat->xdgToplevel) {
         xdg_toplevel_set_minimized(win->plat->xdgToplevel);
+        if (gWlDisplay) wl_display_flush(gWlDisplay);
     }
 }
 
 ScreenBounds WindowContentBounds(Window* win) {
     if (!win || !win->plat) return {};
-    return {0, 0, win->plat->dipW, win->plat->dipH};
+    return {win->plat->posX, win->plat->posY, win->plat->dipW, win->plat->dipH};
 }
 
 ScreenBounds WindowFrameBounds(Window* win) {
     return WindowContentBounds(win);
 }
 
+ScreenBounds WindowDisplayBounds(Window* win);
+
 void WindowSetFrameBounds(Window* win, ScreenBounds outer) {
-    if (!win || !win->plat) return;
-    if (outer.w > 0 && outer.h > 0) {
-        win->plat->dipW = outer.w;
-        win->plat->dipH = outer.h;
-        win->plat->pxW = outer.w * win->plat->scale;
-        win->plat->pxH = outer.h * win->plat->scale;
+    if (!win || !win->plat || outer.IsEmpty()) return;
+    PlatWindow* pw = win->plat;
+    pw->posX = outer.x;
+    pw->posY = outer.y;
+
+    if (pw->xdgToplevel) {
+        ScreenBounds disp = WindowDisplayBounds(win);
+        bool matchesDisplay = !disp.IsEmpty() && outer.w >= disp.w && outer.h >= disp.h;
+        if (matchesDisplay && win->opts.maximizable) {
+            if (!win->maximized) {
+                xdg_toplevel_set_maximized(pw->xdgToplevel);
+                wl_display_flush(gWlDisplay);
+            }
+            return;
+        }
+        if (win->maximized && !matchesDisplay) {
+            xdg_toplevel_unset_maximized(pw->xdgToplevel);
+        }
+        pw->savedNormalW = outer.w;
+        pw->savedNormalH = outer.h;
+        pw->dipW = outer.w;
+        pw->dipH = outer.h;
+        pw->pxW = outer.w * pw->scale;
+        pw->pxH = outer.h * pw->scale;
+        if (!win->opts.resizable) {
+            xdg_toplevel_set_min_size(pw->xdgToplevel, outer.w, outer.h);
+            xdg_toplevel_set_max_size(pw->xdgToplevel, outer.w, outer.h);
+        }
+        if (pw->xdgSurface && pw->configured) {
+            xdg_surface_set_window_geometry(pw->xdgSurface, 0, 0, pw->dipW, pw->dipH);
+        }
+        wl_display_flush(gWlDisplay);
         FrameConfigured(win);
         win->dirty = true;
+        return;
     }
+
+    if (pw->xdgPopup && pw->xdgPositioner) {
+        pw->dipW = outer.w;
+        pw->dipH = outer.h;
+        pw->pxW = outer.w * pw->scale;
+        pw->pxH = outer.h * pw->scale;
+        ScreenBounds parentBounds = (win->opts.parent && win->opts.parent->plat)
+                                        ? WindowContentBounds(win->opts.parent)
+                                        : ScreenBounds{};
+        xdg_positioner_set_size(pw->xdgPositioner, pw->dipW, pw->dipH);
+        xdg_positioner_set_anchor_rect(pw->xdgPositioner, outer.x - parentBounds.x,
+                                       outer.y - parentBounds.y, 1, 1);
+        if (gXdgWmBaseVersion >= 3) {
+            xdg_popup_reposition(pw->xdgPopup, pw->xdgPositioner, ++pw->repositionToken);
+        }
+        wl_display_flush(gWlDisplay);
+        FrameConfigured(win);
+        win->dirty = true;
+        return;
+    }
+
+    pw->dipW = outer.w;
+    pw->dipH = outer.h;
+    pw->pxW = outer.w * pw->scale;
+    pw->pxH = outer.h * pw->scale;
+    FrameConfigured(win);
+    win->dirty = true;
 }
 
 ScreenBounds WindowFrameForContent(Window* nearby, const WinOpts& opts, ScreenBounds content) {
@@ -2203,9 +3048,10 @@ ScreenBounds WindowFrameForContent(Window* nearby, const WinOpts& opts, ScreenBo
 }
 
 ScreenBounds WindowDisplayBounds(Window* win) {
-    (void)win;
-    if (len(gOutputs) > 0) {
-        return {gOutputs[0].x, gOutputs[0].y, gOutputs[0].w, gOutputs[0].h};
+    if (WlOutputInfo* out = PrimaryOutputForWindow(win)) {
+        int lw = 1920, lh = 1080;
+        OutputLogicalSize(out, &lw, &lh);
+        return {out->x, out->y, lw, lh};
     }
     return {0, 0, 1920, 1080};
 }
@@ -2220,7 +3066,6 @@ Window* WindowAtPoint(Window* win, Point pt, Point* out) {
 }
 
 void PlatWindowShow(Window* win, bool visible, bool activate) {
-    (void)activate;
     if (!win || !win->plat) return;
     win->plat->visible = visible;
     if (visible) {
@@ -2228,6 +3073,9 @@ void PlatWindowShow(Window* win, bool visible, bool activate) {
         if (win->plat->surface && !win->plat->configured) {
             wl_surface_commit(win->plat->surface);
             wl_display_flush(gWlDisplay);
+        }
+        if (activate && win->opts.activatable) {
+            RequestActivation(win);
         }
     } else if (win->plat->surface) {
         wl_surface_attach(win->plat->surface, nullptr, 0, 0);
@@ -2241,7 +3089,8 @@ bool WindowIsVisible(Window* win) {
 }
 
 void WindowActivateInApp(Window* win) {
-    (void)win;
+    if (!win || !win->plat || !win->plat->visible) return;
+    RequestActivation(win);
 }
 
 bool WindowIsActive(Window* win) {
@@ -2252,11 +3101,33 @@ void PlatWindowSetParent(Window* win, Window* parent) {
     if (win && win->plat && win->plat->xdgToplevel) {
         xdg_toplevel* ptl = (parent && parent->plat) ? parent->plat->xdgToplevel : nullptr;
         xdg_toplevel_set_parent(win->plat->xdgToplevel, ptl);
+        if (gWlDisplay) wl_display_flush(gWlDisplay);
     }
 }
 
 void PlatWindowSetModal(Window* dlg, Window* parent, bool on) {
-    if (on) PlatWindowSetParent(dlg, parent);
+    if (!dlg || !dlg->plat) return;
+    PlatWindow* pw = dlg->plat;
+    pw->isModal = on;
+    if (on) {
+        PlatWindowSetParent(dlg, parent);
+        if (gXdgDialogWm && pw->xdgToplevel) {
+            if (!pw->xdgDialog) {
+                pw->xdgDialog = xdg_wm_dialog_v1_get_xdg_dialog(gXdgDialogWm, pw->xdgToplevel);
+            }
+            if (pw->xdgDialog) {
+                xdg_dialog_v1_set_modal(pw->xdgDialog);
+            }
+        }
+    } else {
+        if (pw->xdgDialog) {
+            xdg_dialog_v1_unset_modal(pw->xdgDialog);
+            xdg_dialog_v1_destroy(pw->xdgDialog);
+            pw->xdgDialog = nullptr;
+        }
+        PlatWindowSetParent(dlg, nullptr);
+    }
+    if (gWlDisplay) wl_display_flush(gWlDisplay);
 }
 
 void WindowSetMinSize(Window* win, Size content) {
@@ -2283,6 +3154,7 @@ void AppToggleMaximize(Window* win) {
     } else {
         xdg_toplevel_set_maximized(win->plat->xdgToplevel);
     }
+    if (gWlDisplay) wl_display_flush(gWlDisplay);
 }
 
 void WindowSetFullScreen(Window* win, bool fullScreen) {
@@ -2292,11 +3164,37 @@ void WindowSetFullScreen(Window* win, bool fullScreen) {
     } else {
         xdg_toplevel_unset_fullscreen(win->plat->xdgToplevel);
     }
+    if (gWlDisplay) wl_display_flush(gWlDisplay);
 }
 
 void AppWindowSetOpacity(Window* win, int percent) {
-    (void)win;
-    (void)percent;
+    if (!win || !win->plat) return;
+    int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+    PlatWindow* pw = win->plat;
+    if (pw->opacityPercent == clamped && (!gAlphaModifierMgr || pw->alphaSurface || clamped >= 100)) {
+        return;
+    }
+    pw->opacityPercent = clamped;
+    if (gAlphaModifierMgr && pw->surface) {
+        if (clamped >= 100) {
+            if (pw->alphaSurface) {
+                wp_alpha_modifier_surface_v1_destroy(pw->alphaSurface);
+                pw->alphaSurface = nullptr;
+            }
+        } else {
+            if (!pw->alphaSurface) {
+                pw->alphaSurface =
+                    wp_alpha_modifier_v1_get_surface(gAlphaModifierMgr, pw->surface);
+            }
+            if (pw->alphaSurface) {
+                uint32_t mult = (uint32_t)((double)clamped / 100.0 * (double)UINT32_MAX + 0.5);
+                wp_alpha_modifier_surface_v1_set_multiplier(pw->alphaSurface, mult);
+            }
+        }
+        wl_surface_commit(pw->surface);
+        if (gWlDisplay) wl_display_flush(gWlDisplay);
+    }
+    win->dirty = true;
 }
 
 bool PlatWindowCanBeTransparent() {
@@ -2304,12 +3202,27 @@ bool PlatWindowCanBeTransparent() {
 }
 
 void AppWindowSetClickThrough(Window* win, bool on) {
-    (void)win;
-    (void)on;
+    if (!win || !win->plat || !win->plat->surface || !gWlCompositor) return;
+    PlatWindow* pw = win->plat;
+    if (pw->clickThrough == on) return;
+    pw->clickThrough = on;
+    if (on) {
+        wl_region* empty = wl_compositor_create_region(gWlCompositor);
+        if (empty) {
+            wl_surface_set_input_region(pw->surface, empty);
+            wl_region_destroy(empty);
+        }
+    } else {
+        wl_surface_set_input_region(pw->surface, nullptr);
+    }
+    wl_surface_commit(pw->surface);
+    if (gWlDisplay) wl_display_flush(gWlDisplay);
 }
 
 void AppDrag(Window* win) {
     if (win && win->plat && win->plat->xdgToplevel && gWlSeat && gLastPointerSerial) {
+        gPointerButtons = 0;
+        if (gMouseCaptureWin == win) gMouseCaptureWin = nullptr;
         WindowCancelPointerGesture(win);
         xdg_toplevel_move(win->plat->xdgToplevel, gWlSeat, gLastPointerSerial);
     }
@@ -2375,20 +3288,30 @@ void PlatShutdown(App* app) {
     if (gWlApp == app) gWlApp = nullptr;
     AccessibilityLinuxShutdown();
     WakeShutdown();
+    CancelAsyncDnd();
     StrFree(gClipboard);
     StrFree(gClipboardPng);
     StrFree(gClipboardPaths);
     gClipboard = {};
     gClipboardPng = {};
     gClipboardPaths = {};
-    ClearSelectionMimes();
+    DestroyAllOffers();
+    for (int i = 0; i < len(gPendingActivations); i++) {
+        WlActivationReq* req = gPendingActivations[i];
+        if (req) {
+            if (req->token) xdg_activation_token_v1_destroy(req->token);
+            delete req;
+        }
+    }
+    VecReset(gPendingActivations);
+    gPointerWin = nullptr;
+    gMouseCaptureWin = nullptr;
+    gKeyboardWin = nullptr;
+    gPointerButtons = 0;
+    gSwallowedButtons = 0;
     if (gClipboardSource) {
         wl_data_source_destroy(gClipboardSource);
         gClipboardSource = nullptr;
-    }
-    if (gSelectionOffer) {
-        wl_data_offer_destroy(gSelectionOffer);
-        gSelectionOffer = nullptr;
     }
     if (gWlDataDevice) {
         wl_data_device_destroy(gWlDataDevice);
@@ -2398,6 +3321,7 @@ void PlatShutdown(App* app) {
         wl_data_device_manager_destroy(gWlDataMgr);
         gWlDataMgr = nullptr;
     }
+    gWlDataMgrVersion = 0;
     if (gCursorShapeDev) {
         wp_cursor_shape_device_v1_destroy(gCursorShapeDev);
         gCursorShapeDev = nullptr;
@@ -2414,6 +3338,7 @@ void PlatShutdown(App* app) {
         wl_cursor_theme_destroy(gCursorTheme);
         gCursorTheme = nullptr;
     }
+    gCursorThemeScale = 0;
     if (gWlPointer) {
         wl_pointer_destroy(gWlPointer);
         gWlPointer = nullptr;
@@ -2439,9 +3364,24 @@ void PlatShutdown(App* app) {
         gXkbCtx = nullptr;
     }
     for (int i = 0; i < len(gOutputs); i++) {
-        if (gOutputs[i].output) wl_output_destroy(gOutputs[i].output);
+        if (gOutputs[i]) {
+            if (gOutputs[i]->output) wl_output_destroy(gOutputs[i]->output);
+            delete gOutputs[i];
+        }
     }
     VecReset(gOutputs);
+    if (gAlphaModifierMgr) {
+        wp_alpha_modifier_v1_destroy(gAlphaModifierMgr);
+        gAlphaModifierMgr = nullptr;
+    }
+    if (gXdgDialogWm) {
+        xdg_wm_dialog_v1_destroy(gXdgDialogWm);
+        gXdgDialogWm = nullptr;
+    }
+    if (gXdgActivation) {
+        xdg_activation_v1_destroy(gXdgActivation);
+        gXdgActivation = nullptr;
+    }
     if (gXdgDecoMgr) {
         zxdg_decoration_manager_v1_destroy(gXdgDecoMgr);
         gXdgDecoMgr = nullptr;
@@ -2450,6 +3390,7 @@ void PlatShutdown(App* app) {
         xdg_wm_base_destroy(gXdgWmBase);
         gXdgWmBase = nullptr;
     }
+    gXdgWmBaseVersion = 0;
     if (gWlShm) {
         wl_shm_destroy(gWlShm);
         gWlShm = nullptr;
@@ -2474,13 +3415,24 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
     if (!win) return nullptr;
 
     auto* pw = new PlatWindow();
+    WlOutputInfo* initialOut = PrimaryOutputForWindow(opts.parent);
     if (!opts.bounds.IsEmpty()) {
+        pw->posX = opts.bounds.x;
+        pw->posY = opts.bounds.y;
         if (opts.bounds.w > 0) dipW = opts.bounds.w;
         if (opts.bounds.h > 0) dipH = opts.bounds.h;
+    } else if (initialOut) {
+        pw->posX = initialOut->x;
+        pw->posY = initialOut->y;
     }
     pw->dipW = dipW > 0 ? dipW : 800;
     pw->dipH = dipH > 0 ? dipH : 600;
-    pw->scale = len(gOutputs) > 0 && gOutputs[0].scale > 0 ? gOutputs[0].scale : 1;
+    pw->savedNormalW = pw->dipW;
+    pw->savedNormalH = pw->dipH;
+    pw->scale = (initialOut && initialOut->scale > 0) ? initialOut->scale : 1;
+    if (initialOut && initialOut->refreshMHz > 0) {
+        pw->framePeriod = 1000.0 / (double)initialOut->refreshMHz;
+    }
     pw->pxW = pw->dipW * pw->scale;
     pw->pxH = pw->dipH * pw->scale;
     pw->visible = opts.show;
@@ -2501,8 +3453,10 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
         opts.parent->plat->xdgSurface) {
         pw->xdgPositioner = xdg_wm_base_create_positioner(gXdgWmBase);
         xdg_positioner_set_size(pw->xdgPositioner, pw->dipW, pw->dipH);
-        int ax = opts.bounds.x > 0 ? opts.bounds.x : 0;
-        int ay = opts.bounds.y > 0 ? opts.bounds.y : 0;
+        ScreenBounds parentBounds = WindowContentBounds(opts.parent);
+        bool hasBounds = !opts.bounds.IsEmpty() || opts.bounds.x != 0 || opts.bounds.y != 0;
+        int ax = hasBounds ? (opts.bounds.x - parentBounds.x) : 0;
+        int ay = hasBounds ? (opts.bounds.y - parentBounds.y) : 0;
         xdg_positioner_set_anchor_rect(pw->xdgPositioner, ax, ay, 1, 1);
         xdg_positioner_set_anchor(pw->xdgPositioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
         xdg_positioner_set_gravity(pw->xdgPositioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
@@ -2515,6 +3469,10 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
         pw->xdgPopup =
             xdg_surface_get_popup(pw->xdgSurface, opts.parent->plat->xdgSurface, pw->xdgPositioner);
         xdg_popup_add_listener(pw->xdgPopup, &kXdgPopupListener, win);
+        uint32_t grabSerial = gLastInputSerial ? gLastInputSerial : gLastSerial;
+        if (gWlSeat && grabSerial) {
+            xdg_popup_grab(pw->xdgPopup, gWlSeat, grabSerial);
+        }
     } else {
         pw->xdgToplevel = xdg_surface_get_toplevel(pw->xdgSurface);
         xdg_toplevel_add_listener(pw->xdgToplevel, &kXdgToplevelListener, win);
@@ -2527,13 +3485,21 @@ Window* WindowOpen(App* app, Str title, int dipW, int dipH, WinOpts opts) {
             pw->decoration =
                 zxdg_decoration_manager_v1_get_toplevel_decoration(gXdgDecoMgr, pw->xdgToplevel);
             zxdg_toplevel_decoration_v1_add_listener(pw->decoration, &kDecoListener, win);
-            uint32_t wantMode = (opts.clientTitleBar || opts.borderless)
+            bool wantClient = opts.clientTitleBar || opts.borderless || opts.frameless;
+            uint32_t wantMode = wantClient
                                     ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
                                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
             zxdg_toplevel_decoration_v1_set_mode(pw->decoration, wantMode);
+            pw->serverDecorated = !wantClient;
+            pw->decoConfigured = false;
         }
-        WindowSetMinSize(win, opts.minSize);
-        WindowSetMaxSize(win, opts.maxSize);
+        if (!opts.resizable) {
+            xdg_toplevel_set_min_size(pw->xdgToplevel, pw->dipW, pw->dipH);
+            xdg_toplevel_set_max_size(pw->xdgToplevel, pw->dipW, pw->dipH);
+        } else {
+            WindowSetMinSize(win, opts.minSize);
+            WindowSetMaxSize(win, opts.maxSize);
+        }
     }
 
     if (opts.show) {
@@ -2551,22 +3517,23 @@ static short PollWaylandAndAll(int wlFd, int timeoutMs, ExtraFd* extra, int nExt
     VecClear(pfd);
     int accessibilityFd = AccessibilityLinuxFd();
     VecAppend(pfd, pollfd{wlFd, POLLIN, 0});
-    int wakeIdx = -1;
     if (gWakeFd[0] >= 0) {
-        wakeIdx = len(pfd);
         VecAppend(pfd, pollfd{gWakeFd[0], POLLIN, 0});
     }
     if (accessibilityFd >= 0) {
         VecAppend(pfd, pollfd{accessibilityFd, POLLIN, 0});
     }
-    (void)wakeIdx;
+    if (gAsyncDnd.fd >= 0) {
+        VecAppend(pfd, pollfd{gAsyncDnd.fd, POLLIN, 0});
+    }
     int own = len(pfd);
     for (int i = 0; i < nExtra; i++) {
         VecAppend(pfd, pollfd{extra[i].fd, (short)extra[i].events, 0});
     }
     if (poll(pfd.els, (nfds_t)len(pfd), timeoutMs) < 0) {
+        int err = errno;
         VecClear(pfd);
-        return 0;
+        return err == EINTR ? 0 : POLLERR;
     }
     for (int i = 0; i < nExtra; i++) {
         extra[i].revents = own + i < len(pfd) ? (uint16_t)pfd.els[own + i].revents : 0;
@@ -2586,6 +3553,7 @@ int AppRun(App* app) {
 
     int wlFd = wl_display_get_fd(gWlDisplay);
     while (AppAnyWindowOpen(app)) {
+        if (wl_display_get_error(gWlDisplay) != 0) break;
         if (wl_display_dispatch_pending(gWlDisplay) < 0) break;
         if (!AppAnyWindowOpen(app)) break;
 
@@ -2596,6 +3564,11 @@ int AppRun(App* app) {
         double waitS = RunLoopWaitFor<PlatWindow>(app, &anyDirty);
         if (gRepeatKey && gKeyboardWin && gRepeatRate > 0) {
             double rem = gRepeatNextTime - TimeNow();
+            if (rem < 0) rem = 0;
+            if (waitS < 0 || rem < waitS) waitS = rem;
+        }
+        if (gAsyncDnd.fd >= 0) {
+            double rem = gAsyncDnd.deadline - TimeNow();
             if (rem < 0) rem = 0;
             if (waitS < 0 || rem < waitS) waitS = rem;
         }
@@ -2644,6 +3617,13 @@ int AppRun(App* app) {
 
             if (wlRevents & POLLIN) {
                 if (wl_display_read_events(gWlDisplay) < 0) break;
+                if (wlRevents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    wl_display_dispatch_pending(gWlDisplay);
+                    break;
+                }
+            } else if (wlRevents & (POLLERR | POLLHUP | POLLNVAL)) {
+                wl_display_cancel_read(gWlDisplay);
+                break;
             } else {
                 wl_display_cancel_read(gWlDisplay);
             }
@@ -2654,6 +3634,10 @@ int AppRun(App* app) {
                 g_main_context_dispatch(context);
             }
             if (wl_display_dispatch_pending(gWlDisplay) < 0) break;
+        }
+
+        if (gAsyncDnd.fd >= 0) {
+            PumpAsyncDnd();
         }
 
         if (gRepeatKey && gKeyboardWin && gRepeatRate > 0) {

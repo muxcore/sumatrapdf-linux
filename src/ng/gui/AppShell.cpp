@@ -1227,12 +1227,10 @@ bool AppShellPlaceWindow(MainWindow* win, Rect r, bool maximize) {
         gp::WindowSetFrameBounds(gw, ToGpuiScreen(r));
     }
     if (maximize) {
-        gp::ScreenBounds work = gp::WindowDisplayVisibleBounds(gw);
-        if (!work.IsEmpty()) {
-            gp::WindowSetFrameBounds(gw, work);
+        if (!gw->maximized) {
+            gp::AppToggleMaximize(gw);
         }
         win->isMaximized = true;
-        gw->maximized = true;
     }
     return true;
 }

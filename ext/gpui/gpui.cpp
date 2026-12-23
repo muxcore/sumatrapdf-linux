@@ -265183,6 +265183,7 @@ void CustomProtocolDispatch(const CustomProtocol& protocol, Str id,
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #else
+#include <atomic>
 #include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -265190,8 +265191,11 @@ void CustomProtocolDispatch(const CustomProtocol& protocol, Str id,
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <xkbcommon/xkbcommon.h>
+#include "alpha-modifier-v1-client-protocol.h"
 #include "cursor-shape-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #endif
 #endif

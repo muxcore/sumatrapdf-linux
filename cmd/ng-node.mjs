@@ -4,8 +4,9 @@
 
 import { spawn as cpSpawn, spawnSync as cpSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, globSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { constants as osConstants } from "node:os";
 import { dirname, join, resolve as pathResolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -52,6 +53,37 @@ function globToRegExp(pattern) {
   return new RegExp(re);
 }
 
+function hasDotSegment(p) {
+  return p.split(/[\\/]/).some((seg) => seg.startsWith(".") && seg !== "." && seg !== "..");
+}
+
+function* walkDir(baseDir, relPrefix, onlyFiles, re) {
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const full = join(baseDir, entry.name);
+    let isDir = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      try {
+        isDir = statSync(full).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
+      if (!onlyFiles && re.test(rel)) yield rel;
+      yield* walkDir(full, rel, onlyFiles, re);
+    } else if (re.test(rel)) {
+      yield rel;
+    }
+  }
+}
+
 class Glob {
   constructor(pattern) {
     this.pattern = pattern;
@@ -62,11 +94,18 @@ class Glob {
   *scanSync(opts = {}) {
     const cwd = opts.cwd || process.cwd();
     const onlyFiles = opts.onlyFiles ?? true;
+    const includeDot = opts.dot === true;
+    if (includeDot) {
+      const re = globToRegExp(this.pattern);
+      yield* walkDir(cwd, "", onlyFiles, re);
+      return;
+    }
     const matches = globSync(this.pattern, {
       cwd,
-      exclude: opts.dot === false ? (p) => p.startsWith(".") : undefined,
+      exclude: (p) => hasDotSegment(p),
     });
     for (const m of matches) {
+      if (hasDotSegment(m)) continue;
       if (onlyFiles) {
         try {
           if (statSync(join(cwd, m)).isDirectory()) continue;
@@ -83,20 +122,48 @@ function mapStdio(opt) {
   return opt || "pipe";
 }
 
+function signalExitCode(signal) {
+  if (!signal) return 1;
+  const num = osConstants.signals?.[signal];
+  return typeof num === "number" ? 128 + num : 1;
+}
+
+function isBinaryOrTextInput(val) {
+  return typeof val === "string" || ArrayBuffer.isView(val) || val instanceof ArrayBuffer;
+}
+
 if (!globalThis.Bun) {
   globalThis.Bun = {
     Glob,
     which,
     spawnSync(cmd, opts = {}) {
       const [exe, ...args] = cmd;
+      const hasStdinData =
+        opts.input !== undefined ||
+        (opts.stdin !== undefined &&
+          opts.stdin !== null &&
+          opts.stdin !== "pipe" &&
+          opts.stdin !== "inherit" &&
+          opts.stdin !== "ignore" &&
+          isBinaryOrTextInput(opts.stdin));
+      const input = opts.input !== undefined ? opts.input : hasStdinData ? opts.stdin : undefined;
+      const stdinStdio = hasStdinData ? "pipe" : mapStdio(opts.stdin);
       const res = cpSpawnSync(exe, args, {
         cwd: opts.cwd,
         env: opts.env,
-        stdio: [mapStdio(opts.stdin), mapStdio(opts.stdout), mapStdio(opts.stderr)],
+        input,
+        timeout: opts.timeout,
+        maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024,
+        killSignal: opts.killSignal,
+        stdio: [stdinStdio, mapStdio(opts.stdout), mapStdio(opts.stderr)],
       });
+      const signalCode = res.signal ?? null;
+      const exitCode =
+        res.status !== null ? res.status : signalCode ? signalExitCode(signalCode) : res.error ? 1 : 0;
       return {
-        exitCode: res.status ?? (res.error ? 1 : 0),
-        success: res.status === 0,
+        exitCode,
+        signalCode,
+        success: res.status === 0 && !signalCode && !res.error,
         stdout: res.stdout ? Buffer.from(res.stdout) : Buffer.alloc(0),
         stderr: res.stderr ? Buffer.from(res.stderr) : Buffer.alloc(0),
       };
@@ -106,17 +173,35 @@ if (!globalThis.Bun) {
       const child = cpSpawn(exe, args, {
         cwd: opts.cwd,
         env: opts.env,
+        timeout: opts.timeout,
+        killSignal: opts.killSignal,
         stdio: [mapStdio(opts.stdin), mapStdio(opts.stdout), mapStdio(opts.stderr)],
       });
-      const exited = new Promise((res) => {
-        child.on("close", (code) => res(code ?? 1));
-        child.on("error", () => res(1));
-      });
-      return {
-        exited,
+      const proc = {
+        pid: child.pid,
+        exitCode: null,
+        signalCode: null,
+        killed: false,
+        kill(sig) {
+          return child.kill(sig);
+        },
+        exited: null,
         stdout: child.stdout ? Readable.toWeb(child.stdout) : undefined,
         stderr: child.stderr ? Readable.toWeb(child.stderr) : undefined,
       };
+      proc.exited = new Promise((res) => {
+        child.on("close", (code, signal) => {
+          proc.exitCode = code;
+          proc.signalCode = signal ?? null;
+          proc.killed = child.killed || signal !== null;
+          res(code !== null ? code : signalExitCode(signal));
+        });
+        child.on("error", () => {
+          proc.exitCode = 1;
+          res(1);
+        });
+      });
+      return proc;
     },
     file(p) {
       return {
